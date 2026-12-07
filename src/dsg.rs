@@ -132,6 +132,37 @@ fn other_parties<T>(
         .filter(move |p| *p != party_id)
 }
 
+/// Check that a batch of P2P messages contains exactly one message from
+/// each expected peer, and that every message is addressed to `my_id`.
+/// A party id that appears twice would let colluders make an honest party
+/// reuse the same OT seed and MtA session id (GHSA-52rv-7qw5-79pc).
+fn check_p2p_ids(
+    expected: impl Iterator<Item = u8>,
+    my_id: u8,
+    ids: impl Iterator<Item = (u8, u8)>,
+) -> Result<(), SignError> {
+    let mut expected: Vec<u8> = expected.collect();
+    let mut seen: Vec<u8> = Vec::with_capacity(expected.len());
+
+    for (from_id, to_id) in ids {
+        if to_id != my_id || !expected.contains(&from_id) {
+            return Err(SignError::MissingMessage);
+        }
+        if seen.contains(&from_id) {
+            return Err(SignError::MissingMessage);
+        }
+        seen.push(from_id);
+    }
+
+    expected.sort_unstable();
+    seen.sort_unstable();
+    if expected != seen {
+        return Err(SignError::MissingMessage);
+    }
+
+    Ok(())
+}
+
 impl State {
     pub fn new<R: RngCore + CryptoRng>(
         rng: &mut R,
@@ -206,6 +237,14 @@ impl State {
         }
 
         for msg in msgs {
+            // Each party id must be valid and appear only once. `sid_list`
+            // already holds our own id, so this also rejects our own id.
+            if msg.from_id >= self.keyshare.total_parties
+                || self.sid_list.iter().any(|(p, _)| *p == msg.from_id)
+            {
+                return Err(SignError::MissingMessage);
+            }
+
             // make sure msg is unique
             if self
                 .sid_list
@@ -246,13 +285,25 @@ impl State {
 
         let party_id = self.keyshare.party_id;
 
-        Ok(other_parties(&self.sid_list, party_id)
+        let senders: Vec<u8> =
+            other_parties(&self.sid_list, party_id).collect();
+
+        // Each OT seed and MtA session id must be used at most once per session.
+        let mut used_receiver_sids: Vec<[u8; 32]> =
+            Vec::with_capacity(senders.len());
+
+        senders
+            .into_iter()
             .map(|sender_id| {
                 let sid = mta_session_id(
                     &self.final_session_id,
                     sender_id,
                     party_id,
                 );
+                if used_receiver_sids.contains(&sid) {
+                    return Err(SignError::MissingMessage);
+                }
+                used_receiver_sids.push(sid);
 
                 let sender_ot_results = &self.keyshare.seed_ot_senders
                     [get_idx_from_id(self.keyshare.party_id, sender_id)
@@ -269,15 +320,15 @@ impl State {
                 self.mta_receiver_list
                     .push(sender_id, (mta_receiver.into(), chi_i_j));
 
-                SignMsg2 {
+                Ok(SignMsg2 {
                     from_id: party_id,
                     to_id: sender_id,
                     final_session_id: self.final_session_id,
 
                     mta_msg_1,
-                }
+                })
             })
-            .collect())
+            .collect()
     }
 
     /// Round 2
@@ -292,6 +343,12 @@ impl State {
         }
 
         let my_party_id = self.keyshare.party_id;
+
+        check_p2p_ids(
+            other_parties(&self.sid_list, my_party_id),
+            my_party_id,
+            msgs.iter().map(|m| (m.from_id, m.to_id)),
+        )?;
 
         let zeta_i = get_zeta_i(
             &self.keyshare,
@@ -316,6 +373,10 @@ impl State {
         self.sk_i = coeff * self.keyshare.s_i + self.additive_offset + zeta_i;
         self.pk_i = (ProjectivePoint::GENERATOR * self.sk_i).to_affine();
 
+        // Each OT seed and MtA session id must be used at most once per session.
+        let mut processed_rvole_sids: Vec<[u8; 32]> =
+            Vec::with_capacity(msgs.len());
+
         let output: Vec<SignMsg3> = msgs
             .into_iter()
             .map(|msg| {
@@ -330,6 +391,10 @@ impl State {
                     my_party_id,
                     party_id,
                 );
+                if processed_rvole_sids.contains(&sid) {
+                    return Err(SignError::MissingMessage);
+                }
+                processed_rvole_sids.push(sid);
 
                 let seed_ot_results = &self.keyshare.seed_ot_receivers
                     [get_idx_from_id(my_party_id, party_id) as usize];
@@ -385,6 +450,13 @@ impl State {
             return Err(SignError::MissingMessage);
         }
 
+        let my_party_id = self.keyshare.party_id;
+        check_p2p_ids(
+            other_parties(&self.sid_list, my_party_id),
+            my_party_id,
+            msgs.iter().map(|m| (m.from_id, m.to_id)),
+        )?;
+
         let mut big_r_star = ProjectivePoint::IDENTITY;
         let mut sum_pk_j = ProjectivePoint::IDENTITY;
         let mut sum_psi_j_i = Scalar::ZERO;
@@ -397,8 +469,9 @@ impl State {
             }
 
             let party_id = msg3.from_id;
-            let (mta_receiver, chi_i_j) =
-                self.mta_receiver_list.pop_pair(party_id);
+            let (mta_receiver, chi_i_j) = self
+                .mta_receiver_list
+                .pop_pair_or_err(party_id, SignError::MissingMessage)?;
 
             let [d_u, d_v] = mta_receiver
                 .process(&msg3.mta_msg2)
@@ -869,5 +942,91 @@ mod tests {
         let new_shares = dkg_inner(rotation_states);
 
         dsg(&new_shares[..2]);
+    }
+
+    #[test]
+    fn duplicate_party_id_rejected_round1() {
+        let shares = dkg(3, 3);
+        let mut rng = rand::thread_rng();
+        let path = DerivationPath::from_str("m").unwrap();
+
+        let mut honest =
+            State::new(&mut rng, shares[0].clone(), &path).unwrap();
+        // Two colluders both claiming party id 2.
+        let mut c_a = State::new(&mut rng, shares[2].clone(), &path).unwrap();
+        let mut c_b = State::new(&mut rng, shares[2].clone(), &path).unwrap();
+
+        let msgs = vec![c_a.generate_msg1(), c_b.generate_msg1()];
+        assert!(matches!(
+            honest.handle_msg1(&mut rng, msgs),
+            Err(SignError::MissingMessage)
+        ));
+    }
+
+    #[test]
+    fn own_or_out_of_range_party_id_rejected_round1() {
+        let shares = dkg(3, 3);
+        let mut rng = rand::thread_rng();
+        let path = DerivationPath::from_str("m").unwrap();
+
+        let mut honest =
+            State::new(&mut rng, shares[0].clone(), &path).unwrap();
+        let mut p1 = State::new(&mut rng, shares[1].clone(), &path).unwrap();
+        let mut p2 = State::new(&mut rng, shares[2].clone(), &path).unwrap();
+
+        let mut own = p2.generate_msg1();
+        own.from_id = 0;
+        assert!(honest
+            .handle_msg1(&mut rng, vec![p1.generate_msg1(), own])
+            .is_err());
+
+        let mut honest =
+            State::new(&mut rng, shares[0].clone(), &path).unwrap();
+        let mut oor = p2.generate_msg1();
+        oor.from_id = 3;
+        assert!(honest
+            .handle_msg1(&mut rng, vec![p1.generate_msg1(), oor])
+            .is_err());
+    }
+
+    #[test]
+    fn duplicate_party_id_rejected_round2() {
+        let shares = dkg(3, 3);
+        let mut rng = rand::thread_rng();
+        let path = DerivationPath::from_str("m").unwrap();
+
+        let mut parties: Vec<State> = shares
+            .iter()
+            .map(|s| State::new(&mut rng, s.clone(), &path).unwrap())
+            .collect();
+        let msg1: Vec<SignMsg1> =
+            parties.iter_mut().map(|p| p.generate_msg1()).collect();
+
+        let mut msg2 = vec![];
+        for p in parties.iter_mut() {
+            let batch = msg1
+                .iter()
+                .filter(|m| m.from_id != p.keyshare.party_id)
+                .cloned()
+                .collect();
+            msg2.extend(p.handle_msg1(&mut rng, batch).unwrap());
+        }
+
+        // Party 0 receives party 2's message twice instead of 1's and 2's.
+        let from2 = msg2
+            .iter()
+            .find(|m| m.from_id == 2 && m.to_id == 0)
+            .unwrap()
+            .clone();
+        assert!(matches!(
+            parties[0].handle_msg2(&mut rng, vec![from2.clone(), from2]),
+            Err(SignError::MissingMessage)
+        ));
+
+        // Wrong recipient is rejected too.
+        let mut to_wrong: Vec<SignMsg2> =
+            msg2.iter().filter(|m| m.to_id == 1).cloned().collect();
+        to_wrong[0].to_id = 0;
+        assert!(parties[1].handle_msg2(&mut rng, to_wrong).is_err());
     }
 }
