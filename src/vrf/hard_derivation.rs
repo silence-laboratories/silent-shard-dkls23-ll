@@ -69,7 +69,17 @@ impl MpcDeriveInit {
     }
 }
 
+/// Purpose label used by [`State::new_domain_separated`] (same label as
+/// `multi_party_schnorr::vrf::HARD_DERIVE_VRF_PURPOSE`).
+pub const HARD_DERIVE_VRF_PURPOSE: &[u8] = b"SL-HARD-DERIVE-V1";
+
 impl State {
+    /// Hard derivation with the plain VRF output `RO(z)` (backward compatible).
+    ///
+    /// The VRF output for `path` is then identical to a plain VRF evaluation
+    /// ([`eval::State`]) of `path` with the same output length on the same VRF
+    /// key. Use one VRF key per purpose, or prefer
+    /// [`Self::new_domain_separated`].
     pub fn new<R: RngCore + CryptoRng>(
         init: MpcDeriveInit,
         path: Vec<u8>,
@@ -81,6 +91,28 @@ impl State {
             HARD_DERIVE_VRF_OUTPUT_BITS,
             rng,
         )?;
+        Ok(Self { init, vrf })
+    }
+
+    /// Hard derivation whose VRF output is bound to
+    /// [`HARD_DERIVE_VRF_PURPOSE`] (AUDIT-207).
+    ///
+    /// A plain VRF evaluation of the same bytes on the same key can no longer
+    /// equal the derivation secret. The derived keys differ from those of
+    /// [`Self::new`], and every party in the quorum must use the same
+    /// constructor (a mix aborts with a consistency-hash mismatch).
+    pub fn new_domain_separated<R: RngCore + CryptoRng>(
+        init: MpcDeriveInit,
+        path: Vec<u8>,
+        rng: &mut R,
+    ) -> Result<Self, HardDeriveError> {
+        let vrf = eval::State::new_with_output_bits(
+            &init.vrf_keyshare,
+            path,
+            HARD_DERIVE_VRF_OUTPUT_BITS,
+            rng,
+        )?
+        .with_purpose(HARD_DERIVE_VRF_PURPOSE.to_vec())?;
         Ok(Self { init, vrf })
     }
 
@@ -439,6 +471,114 @@ mod tests {
             .unwrap(),
         );
         vk.verify_prehash(&TEST_HASH, &sig).unwrap();
+    }
+
+    #[test]
+    fn domain_separated_hard_derive_differs_and_is_consistent() {
+        let mut rng = rand::thread_rng();
+        let inits = mpc_derive_init(3, 2);
+        let path = b"m/44'/0'/0'".to_vec();
+
+        let plain = run_hard_derive(inits.clone(), &path, 2);
+        let separated: Vec<State> = inits
+            .iter()
+            .cloned()
+            .map(|init| {
+                State::new_domain_separated(init, path.clone(), &mut rng)
+                    .unwrap()
+            })
+            .collect();
+        let separated = hard_derive_inner(separated, 2);
+
+        assert_eq!(
+            separated[0].public_key_prime,
+            separated[1].public_key_prime
+        );
+        assert_eq!(separated[0].chain_code, separated[1].chain_code);
+        assert_ne!(separated[0].public_key_prime, plain[0].public_key_prime);
+        assert_ne!(separated[0].chain_code, plain[0].chain_code);
+    }
+
+    #[test]
+    fn mixed_plain_and_domain_separated_quorum_aborts() {
+        let mut rng = rand::thread_rng();
+        let inits = mpc_derive_init(3, 2);
+        let path = b"m/44'/0'/0'".to_vec();
+
+        let mut a =
+            State::new(inits[0].clone(), path.clone(), &mut rng).unwrap();
+        let mut b =
+            State::new_domain_separated(inits[1].clone(), path, &mut rng)
+                .unwrap();
+        let msg_a = a.generate_msg0().unwrap();
+        let msg_b = b.generate_msg0().unwrap();
+
+        assert!(a.handle_msg0(&mut rng, vec![msg_b], None).is_err());
+        assert!(b.handle_msg0(&mut rng, vec![msg_a], None).is_err());
+    }
+
+    /// Key shares and hard-derivation result recorded with an earlier
+    /// `sl-mpc-vrf` / `sl-mpc-derive` release.
+    #[derive(Serialize, serde::Deserialize)]
+    struct CompatFixture {
+        inits: Vec<MpcDeriveInit>,
+        path: Vec<u8>,
+        public_key_prime: Vec<u8>,
+        chain_code: [u8; 32],
+    }
+
+    const COMPAT_FIXTURE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/hard_derive_v0_1.cbor"
+    );
+
+    fn point_bytes(p: &ProjectivePoint) -> Vec<u8> {
+        use k256::elliptic_curve::sec1::ToEncodedPoint;
+        AffinePoint::from(*p)
+            .to_encoded_point(true)
+            .as_bytes()
+            .to_vec()
+    }
+
+    /// Writes [`COMPAT_FIXTURE`]. Run only when recording a new fixture:
+    /// `cargo test --features vrf -- --ignored record_hard_derive_compat_fixture`
+    #[test]
+    #[ignore]
+    fn record_hard_derive_compat_fixture() {
+        let inits = mpc_derive_init(3, 2);
+        let path = b"m/44'/0'/0'".to_vec();
+        let outputs = run_hard_derive(inits.clone(), &path, 2);
+        let fixture = CompatFixture {
+            inits,
+            path,
+            public_key_prime: point_bytes(&outputs[0].public_key_prime),
+            chain_code: outputs[0].chain_code,
+        };
+        let mut bytes = vec![];
+        ciborium::into_writer(&fixture, &mut bytes).unwrap();
+        std::fs::create_dir_all(
+            std::path::Path::new(COMPAT_FIXTURE).parent().unwrap(),
+        )
+        .unwrap();
+        std::fs::write(COMPAT_FIXTURE, bytes).unwrap();
+    }
+
+    /// Key shares from the earlier release still load, and hard derivation of
+    /// the same path yields the same child public key and chain code.
+    #[test]
+    fn hard_derive_matches_recorded_fixture() {
+        let bytes = std::fs::read(COMPAT_FIXTURE).expect("fixture missing");
+        let fixture: CompatFixture =
+            ciborium::from_reader(bytes.as_slice()).unwrap();
+
+        let outputs = run_hard_derive(fixture.inits, &fixture.path, 2);
+        for out in &outputs {
+            assert_eq!(
+                point_bytes(&out.public_key_prime),
+                fixture.public_key_prime
+            );
+            assert_eq!(out.chain_code, fixture.chain_code);
+        }
     }
 
     #[test]
