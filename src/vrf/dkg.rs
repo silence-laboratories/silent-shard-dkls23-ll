@@ -44,6 +44,10 @@ impl State {
     }
 
     /// Round 1 inbound: collect commitments, emit one P2P opening per party.
+    ///
+    /// Each returned [`VrfKeygenMsg2`] carries the **plaintext** Shamir share
+    /// for its `to_party` (AUDIT-203). Encrypt and authenticate every message
+    /// to its recipient; never broadcast the returned list.
     pub fn handle_msg1<R: RngCore + CryptoRng>(
         &mut self,
         rng: &mut R,

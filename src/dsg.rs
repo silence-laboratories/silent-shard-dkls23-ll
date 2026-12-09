@@ -136,7 +136,7 @@ fn other_parties<T>(
 /// each expected peer, and that every message is addressed to `my_id`.
 /// A party id that appears twice would let colluders make an honest party
 /// reuse the same OT seed and MtA session id (GHSA-52rv-7qw5-79pc).
-fn check_p2p_ids(
+pub(crate) fn check_p2p_ids(
     expected: impl Iterator<Item = u8>,
     my_id: u8,
     ids: impl Iterator<Item = (u8, u8)>,

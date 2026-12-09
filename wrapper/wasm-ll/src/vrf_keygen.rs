@@ -115,6 +115,10 @@ impl VrfKeygenSession {
         }
     }
 
+    /// Processes one round of inbound messages. After round 1 the returned
+    /// messages are P2P and each carries a **plaintext** Shamir share for its
+    /// receiver: encrypt and authenticate every one of them to that receiver,
+    /// as for every other P2P message.
     #[wasm_bindgen(js_name = handleMessages)]
     pub fn handle_messages(
         &mut self,

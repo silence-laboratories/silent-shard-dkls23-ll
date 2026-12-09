@@ -61,6 +61,21 @@ impl State {
         })
     }
 
+    /// Bind this evaluation to a purpose label (AUDIT-207); see
+    /// [`sl_mpc_vrf::eval::Context::with_purpose`].
+    ///
+    /// The output becomes `RO("SL-VRF-Output" ‖ purpose ‖ output_bits ‖ z)`
+    /// instead of `RO(z)`, and the purpose is part of the round-0 consistency
+    /// hash: every evaluator in the quorum must use the same purpose or the run
+    /// aborts. Must be called before [`Self::generate_msg0`]; `purpose` must not
+    /// be empty.
+    pub fn with_purpose(self, purpose: Vec<u8>) -> Result<Self, VrfError> {
+        Ok(Self {
+            ctx: self.ctx.with_purpose(purpose)?,
+            own_msg0: self.own_msg0,
+        })
+    }
+
     pub fn party_id(&self) -> u8 {
         self.ctx.party_id()
     }
