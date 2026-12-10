@@ -150,9 +150,9 @@ WASM bindings for dkls23-ll.
 
 ### Build:
 Install
-[wasm-pack](https://rustwasm.github.io/wasm-pack/):
+[wasm-pack](https://drager.github.io/wasm-pack/):
 
-```curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh```
+```curl https://drager.github.io/wasm-pack/installer/init.sh -sSf | sh```
 
 
 ```shell
