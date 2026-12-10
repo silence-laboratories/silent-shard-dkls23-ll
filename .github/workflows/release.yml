@@ -16,10 +16,10 @@ jobs:
     strategy:
       max-parallel: 1
       matrix:
-        os: [github-builder]
+        os: [ubuntu-latest]
         arch: [amd64]
         include:
-          - os: github-builder
+          - os: ubuntu-latest
             arch: amd64
             platform: linux
     runs-on: ${{ matrix.os }}
@@ -49,23 +49,22 @@ jobs:
             build-args: VER=${{ steps.version.outputs.tag }}
             load: true
             tags: wasm-ll:latest
-            # Persistent layer cache — on the self-hosted runner subsequent
-            # builds reuse compiled layers (wasm-opt/wasm-pack/crate) instead
-            # of a cold build every tag.
+            # Layer cache shared across runs through the GitHub Actions cache
+            # (type=gha), so repeat tag builds reuse compiled layers
+            # (wasm-opt/wasm-pack/crate) instead of a cold build every tag.
             cache-from: type=gha
             cache-to: type=gha,mode=max
       - name: Extract packages from image
         # Deterministic copy of the built pkg-* dirs out of the wasm-ll image.
-        # --user keeps the files owned by the runner user so the persistent
-        # self-hosted workspace can be cleaned by the next run's Checkout.
+        # --user keeps the files owned by the runner user instead of root.
         run: |
           mkdir -p dist
           docker run --rm --user "$(id -u):$(id -g)" --entrypoint sh \
             -v "$PWD/dist:/out" wasm-ll -c \
             'cp -r /pkg/pkg-web /pkg/pkg-node /pkg/pkg-bundler /pkg/pkg-vrf-web /pkg/pkg-vrf-node /pkg/pkg-vrf-bundler /out/'
       - name: Archive Release
-        # zip-release action needs the system 'zip' binary which isn't on the
-        # self-hosted runner (and sudo isn't passwordless there) — use python3.
+        # zip-release action needs the system 'zip' binary — use python3 to
+        # keep the step independent of image tooling.
         run: |
           cd dist
           python3 -m zipfile -c "../npm-packages-${{ steps.version.outputs.tag }}-${{ matrix.platform }}-${{ matrix.arch }}.zip" .
@@ -99,9 +98,10 @@ jobs:
         # token for a short-lived npm token via Trusted Publishing. No stored
         # NODE_AUTH_TOKEN: setup-node is used WITHOUT registry-url on purpose
         # so it does not inject the repo's npm token.
-        # NOTE: provenance disabled — this repo is public, but npm/sigstore
-        # provenance does not support self-hosted runners (E422), and the
-        # publish runs on the github-builder fleet.
+        # NOTE: provenance disabled — npm/sigstore provenance was rejected
+        # (E422) while publishing ran on the self-hosted github-builder fleet.
+        # Publishing now runs on a GitHub-hosted runner, so enabling it again
+        # is a separate decision left to the repo owner.
         # Prerelease versions (e.g. 1.2.0-pre.x) require --tag; publish them
         # under the 'next' dist-tag so they never become 'latest'.
         env:
